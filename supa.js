@@ -1,159 +1,51 @@
-// Gestor Pro Painel — supa.js: conexão com o Supabase e autenticação.
-// A chave abaixo é a chave PÚBLICA (publishable); é seguro ficar no site.
-// NUNCA coloque aqui a service_role nem a chave do Asaas.
+// Acesso ao Supabase do Gestor Pro. Só usa funções administrativas que JÁ existem no banco e SEMPRE filtra pelo sistema "gestorpro":
+// os dados do Cantina Pro nunca são exibidos nem alterados por este painel.
 import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/+esm';
+import { SUPABASE_URL, SUPABASE_KEY, SISTEMA, FUNCAO_REDEFINIR_SENHA } from '../config.js';
 
-export const SUPABASE_URL = 'https://nopxuyscsiqmtnnexttw.supabase.co';
-export const SUPABASE_KEY = 'sb_publishable_ldAxzoQ6fPDs1pgBqfgiLQ_DAoecerD';
-export const supabase = createClient(SUPABASE_URL, SUPABASE_KEY, {
-  auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true }
-});
-
-export const ctx = { user: null, conta: null, empresa: null };
-
-const $ = s => document.querySelector(s);
-const msg = (t, err) => { const m = $('#loginMsg'); m.textContent = t || ''; m.className = err ? 'err' : ''; };
-const traduz = e => {
-  const t = String(e?.message || e || '');
-  if (/Invalid login/i.test(t)) return 'E-mail ou senha incorretos.';
-  if (/Email not confirmed/i.test(t)) return 'Confirme seu e-mail pelo link que enviamos e tente de novo.';
-  if (/already registered/i.test(t)) return 'Este e-mail já tem cadastro. Use "Entrar".';
-  if (/at least|weak|password/i.test(t) && !/Invalid login/i.test(t)) return 'Senha fraca: use pelo menos 8 caracteres.';
-  if (/rate limit/i.test(t)) return 'Muitas tentativas. Aguarde um minuto.';
-  if (/fetch|network/i.test(t)) return 'Sem conexão com a internet.';
-  return t || 'Não foi possível concluir.';
+export const sb = createClient(SUPABASE_URL, SUPABASE_KEY, { auth: { persistSession: true, autoRefreshToken: true, storageKey: 'gestorpro-painel-auth' } });
+const traduz = m => /Invalid login credentials/i.test(m) ? 'E-mail ou senha incorretos.' : /Email not confirmed/i.test(m) ? 'E-mail ainda não confirmado.' : /Acesso negado|not.*admin/i.test(m) ? 'Esta conta não é administradora da plataforma.' : m;
+export const rpc = async (nome, args) => { const { data, error } = await sb.rpc(nome, args); if (error) throw new Error(traduz(error.message)); return data; };
+const edge = async (nome, body) => {
+  const { data, error } = await sb.functions.invoke(nome, { body });
+  if (error) { let m = error.message; try { m = (await error.context.json()).erro || m; } catch { /* mantém */ } throw new Error(/not found|404|Failed to send/i.test(m) ? `A função "${nome}" não está disponível no Supabase.` : m); }
+  if (data?.erro) throw new Error(data.erro); return data;
 };
+const arr = v => (Array.isArray(v) ? v : []);
 
-const TOKEN_KEY = 'gp_convite';
-const params = new URLSearchParams(location.search);
-if (params.get('convite')) {
-  try { localStorage.setItem(TOKEN_KEY, params.get('convite')); } catch (_) { /* sem storage */ }
-  history.replaceState(null, '', location.pathname);
-}
+export const api = {
+  login: async (email, senha) => { const { error } = await sb.auth.signInWithPassword({ email, password: senha }); if (error) throw new Error(traduz(error.message)); },
+  logout: () => sb.auth.signOut(),
+  sessao: async () => (await sb.auth.getSession()).data.session,
+  souAdmin: () => rpc('admin_sou_admin').then(v => v === true).catch(() => false),
 
-let resolver; let resolvido = false;
-const pronto = new Promise(r => (resolver = r));
-let recuperando = /type=recovery/.test(location.hash);
+  // ---- leitura (filtrada: só Gestor Pro) ----
+  async clientes() {
+    const [k, l] = await Promise.all([rpc('admin_listar_contratos'), rpc('admin_listar_lojistas')]);
+    const mapa = new Map(arr(l).map(x => [x.empresa_id, x]));
+    return arr(k).filter(c => c.sistema === SISTEMA).map(c => { const x = mapa.get(c.empresa_id) || {}; return { ...c, email_dono: x.email_dono || '', documento: x.documento || '', criado_em: x.created_at || null }; });
+  },
+  planos: async () => arr(await rpc('admin_listar_planos')).filter(p => p.sistema === SISTEMA),
+  faturas: async () => arr(await rpc('admin_listar_todas_faturas')).filter(f => f.sistema === SISTEMA),
 
-async function carregarConta() {
-  const { data, error } = await supabase.rpc('minha_conta');
-  if (error) throw error;
-  return data;
-}
+  // ---- clientes e acessos (sempre com p_sistema = gestorpro) ----
+  criarCliente: o => edge('admin-cliente', { acao: 'criar', email: o.email, senha: o.senha, nome: o.nome, documento: o.documento || null, plano_id: o.plano_id || null, dias_teste: o.dias_teste ?? 7 }),
+  definirAcesso: (empresa, acao, dias, motivo) => rpc('admin_definir_acesso_contrato', { p_empresa: empresa, p_sistema: SISTEMA, p_acao: acao, p_dias: dias, p_motivo: motivo || null }),
+  definirPlano: (empresa, plano) => rpc('admin_definir_plano_contrato', { p_empresa: empresa, p_sistema: SISTEMA, p_plano: plano }),
+  // redefinir senha: chama SEMPRE com acao explícita (sem ela a função criaria uma loja do Cantina Pro)
+  redefinirSenha: (empresa, senha) => edge(FUNCAO_REDEFINIR_SENHA, { acao: 'redefinir_senha', empresa_id: empresa, senha }),
 
-function escolherEmpresa(conta) {
-  const list = conta.empresas || [];
-  return list.find(e => e.empresa_id === conta.empresa_atual) || list[0] || null;
-}
+  // ---- planos ----
+  async salvarPlano(o) {
+    const r = await rpc('admin_salvar_plano', { p_id: o.id || null, p_codigo: o.codigo, p_nome: o.nome, p_descricao: o.descricao || null, p_intervalo: o.intervalo, p_preco_centavos: o.preco_centavos, p_ativo: o.ativo });
+    await rpc('admin_definir_plano_sistema', { p_plano: r?.id || o.id, p_sistema: SISTEMA }); return r;
+  },
 
-export async function recarregarConta() {
-  ctx.conta = await carregarConta();
-  ctx.empresa = escolherEmpresa(ctx.conta);
-  return ctx;
-}
-
-async function aposLogin(user) {
-  let conta = await carregarConta();
-
-  const token = (() => { try { return localStorage.getItem(TOKEN_KEY); } catch (_) { return null; } })();
-  if (token) {
-    const { error } = await supabase.rpc('aceitar_convite', { p_token: token });
-    try { localStorage.removeItem(TOKEN_KEY); } catch (_) { /* ok */ }
-    if (error) msg(traduz(error), true);
-    else conta = await carregarConta();
-  }
-
-  if (!conta?.empresas?.length) {
-    const nome = $('#loginEmpresa').value.trim();
-    if (!nome) { msg('Informe o nome da empresa (campo abaixo) e clique em "Entrar".', true); return false; }
-    const { error } = await supabase.rpc('cadastrar_empresa', { p_nome: nome });
-    if (error) throw error;
-    conta = await carregarConta();
-  }
-
-  let emp = escolherEmpresa(conta);
-  if (emp && conta.empresa_atual !== emp.empresa_id) {
-    await supabase.rpc('definir_empresa_atual', { p_empresa: emp.empresa_id });
-  }
-  Object.assign(ctx, { user, conta, empresa: emp });
-
-  $('#empresaNome').textContent = emp?.nome || 'Gestão comercial online';
-  const box = $('#userBox'); box.innerHTML = '';
-  const s = document.createElement('span');
-  s.textContent = user.email || '';
-  box.append(s);
-  if (conta.empresas.length > 1) {
-    const sel = document.createElement('select');
-    for (const e of conta.empresas) sel.add(new Option(e.nome, e.empresa_id, false, e.empresa_id === emp.empresa_id));
-    sel.onchange = async () => { await supabase.rpc('definir_empresa_atual', { p_empresa: sel.value }); location.reload(); };
-    box.append(sel);
-  }
-  const b = document.createElement('button'); b.type = 'button'; b.textContent = 'Sair';
-  b.onclick = async () => { await supabase.auth.signOut(); location.reload(); };
-  box.append(b);
-
-  $('#loginOverlay').hidden = true;
-  document.body.classList.remove('locked');
-  if (!resolvido) { resolvido = true; resolver(ctx); }
-  return true;
-}
-
-async function entrar(criar) {
-  const email = $('#loginEmail').value.trim(), senha = $('#loginSenha').value;
-  if (!email || senha.length < 8) return msg('Informe o e-mail e uma senha de pelo menos 8 caracteres.', true);
-  msg('Aguarde...');
-  try {
-    if (criar) {
-      const { data, error } = await supabase.auth.signUp({ email, password: senha, options: { emailRedirectTo: location.origin + location.pathname } });
-      if (error) throw error;
-      if (!data.session) return msg('Cadastro criado. Confirme o e-mail pelo link enviado e depois clique em "Entrar".');
-      return void (await aposLogin(data.user));
-    }
-    const { data, error } = await supabase.auth.signInWithPassword({ email, password: senha });
-    if (error) throw error;
-    await aposLogin(data.user);
-  } catch (e) { msg(traduz(e), true); }
-}
-
-async function recuperar() {
-  const email = $('#loginEmail').value.trim();
-  if (!email) return msg('Digite seu e-mail acima e clique de novo.', true);
-  const { error } = await supabase.auth.resetPasswordForEmail(email, { redirectTo: location.origin + location.pathname });
-  msg(error ? traduz(error) : 'Enviamos um link para redefinir a senha no seu e-mail.', !!error);
-}
-
-function mostrarRecuperacao() {
-  recuperando = true;
-  $('#loginForm').hidden = true; $('#recForm').hidden = false; $('#loginOverlay').hidden = false;
-}
-
-async function salvarNovaSenha() {
-  const senha = $('#recSenha').value, m = $('#recMsg');
-  if (senha.length < 8) { m.textContent = 'Use pelo menos 8 caracteres.'; m.className = 'err'; return; }
-  const { data, error } = await supabase.auth.updateUser({ password: senha });
-  if (error) { m.textContent = traduz(error); m.className = 'err'; return; }
-  history.replaceState(null, '', location.pathname);
-  recuperando = false;
-  $('#recForm').hidden = true; $('#loginForm').hidden = false;
-  try { if (!(await aposLogin(data.user))) $('#loginOverlay').hidden = false; } catch (e) { msg(traduz(e), true); $('#loginOverlay').hidden = false; }
-}
-
-export function autenticar() {
-  $('#btnEntrar').onclick = () => entrar(false);
-  $('#btnCriar').onclick = () => entrar(true);
-  $('#btnRecuperar').onclick = recuperar;
-  $('#btnNovaSenha').onclick = salvarNovaSenha;
-  $('#loginForm').addEventListener('submit', e => { e.preventDefault(); entrar(false); });
-  $('#recForm').addEventListener('submit', e => { e.preventDefault(); salvarNovaSenha(); });
-  supabase.auth.onAuthStateChange(ev => { if (ev === 'PASSWORD_RECOVERY') mostrarRecuperacao(); });
-
-  (async () => {
-    try {
-      const { data } = await supabase.auth.getSession();
-      if (recuperando) return mostrarRecuperacao();
-      if (data.session) { if (!(await aposLogin(data.session.user))) $('#loginOverlay').hidden = false; }
-      else $('#loginOverlay').hidden = false;
-    } catch (e) { $('#loginOverlay').hidden = false; msg(traduz(e), true); }
-  })();
-  return pronto;
-}
+  // ---- cobranças por PIX (manuais) ----
+  criarFatura: o => rpc('admin_criar_fatura_contrato', { p_empresa: o.empresa_id, p_sistema: SISTEMA, p_valor_centavos: o.valor_centavos, p_vencimento: o.vencimento, p_plano: null }),
+  baixa: id => rpc('admin_baixa_fatura', { p_fatura: id, p_metodo: 'pix' }),
+  cancelarFatura: id => rpc('admin_cancelar_fatura', { p_fatura: id }),
+  pix: id => rpc('fatura_pix', { p_fatura: id }),
+  lerPix: () => rpc('admin_ler_config_pix'),
+  salvarPix: o => rpc('admin_salvar_config_pix', { p_tipo: o.tipo_chave, p_chave: o.chave_pix, p_nome: o.nome_recebedor, p_cidade: o.cidade, p_instrucoes: o.instrucoes || null }),
+};

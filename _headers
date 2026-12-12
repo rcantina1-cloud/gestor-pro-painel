@@ -1,0 +1,10 @@
+# Cloudflare Pages — Gestor Pro Painel Administrativo
+/*
+  X-Frame-Options: DENY
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: strict-origin-when-cross-origin
+  Permissions-Policy: camera=(), microphone=(), geolocation=()
+  Content-Security-Policy: default-src 'self'; script-src 'self' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https://nopxuyscsiqmtnnexttw.supabase.co wss://nopxuyscsiqmtnnexttw.supabase.co; frame-ancestors 'none'
+
+/src/*
+  Cache-Control: no-cache
